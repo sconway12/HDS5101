@@ -1,0 +1,414 @@
+---
+title: "Prediction Model for Dengue"
+author: "Sarah Conway"
+date: "2026-03-13"
+output:
+  html_document: default
+  word_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+
+library(tidyverse)
+library(readxl)
+library(knitr)
+library(broom)
+library(labelled)
+library(ResourceSelection)
+library(marginaleffects)
+library(nnet)
+library(leaps)
+library(glmnet)
+library(pROC)
+library(CalibrationCurves)
+library(rmda)
+library(tree)
+library(dplyr)
+library(randomForest)
+```
+
+# Weather-Related Disease Prediction
+
+## Research Question:
+
+"Can demographic and weather variables predict the probability of Dengue disease?"
+
+-   Outcome = Dengue (binary)
+-   Type = diagnostic model
+
+## Data Processing
+
+Importing the dataset:
+
+```{r loading}
+
+weather_data <- read.csv("C:/Users/Sarah Conway/OneDrive/part 2/OneDrive/HDS5101/Prediction Project/Weather-related disease prediction.csv")
+
+dim(weather_data)
+head(weather_data)
+
+
+```
+
+This dataset contains many symptomatic variables (e.g., joint pain, fatigue, high fever). Based on clinical relevance and availability in practice, a subset of predictors was selected to model the probability of Dengue infection.
+
+The following predictors were included:
+
+-   Gender (0 = Male, 1 = Female)
+
+-   Age
+
+-   Temperature (C)
+
+-   Humidity
+
+-   Wind Speed (km/h)
+
+-   Nausea (0 = No, 1 = Yes)
+
+-   High Fever (0 = No, 1 = Yes)
+
+-   Fatigue (0 = No, 1 = Yes)
+
+-   Headache (0 = No, 1 = Yes)
+
+-   Cough (0 = No, 1 = Yes)
+
+```{r}
+weather_data <- weather_data %>%
+  select(Age, Gender, Temperature..C. , Humidity, Wind.Speed..km.h., nausea, high_fever, fatigue, headache, cough, prognosis)
+
+# Now checking the data type of variables
+
+str(weather_data)
+
+head(weather_data$prognosis)
+
+```
+
+The outcome of interest is the presence of Dengue disease.
+
+A binary outcome variable was created, where:
+
+-   1 = Dengue
+
+-   0 = Other diagnoses (Heart Attack, Influenza, Sinusitis)
+
+```{r targetvariable}
+weather_data$Dengue_binary <- ifelse(weather_data$prognosis == "Dengue", 1, 0)
+
+weather_data$Dengue_binary <- as.factor(weather_data$Dengue_binary)
+
+```
+
+```{r Variable encoding}
+
+weather_data$Gender <- factor(weather_data$Gender,
+                              levels = c(0,1),
+                              labels = c("Male", "Female"))
+
+```
+
+Binary predictors (nausea, high fever, fatigue, headache, cough) were retained as 0/1 indicator variables and included directly in the model.
+
+Continuous variables (age, temperature, humidity, and wind speed) were retained in their original form to avoid loss of information through categorisation.
+
+# Missingness
+
+```{r missingness}
+
+# total missing values
+sum(is.na(weather_data))
+
+# missing per variable
+colSums(is.na(weather_data))
+
+```
+
+No missing values were observed in the dataset. Therefore, no imputation or complete-case analysis was required.
+
+### Selecting Features & Target
+
+The predictors were defined as all selected variables excluding the outcome variable. The target variable for the model is the binary indicator of Dengue infection
+
+```{r selecting features}
+
+x <- weather_data %>% select(-prognosis, -Dengue_binary)
+y <- weather_data$Dengue_binary
+
+```
+
+# Best Model Selection
+
+## LASSO Logistic Regression for Predictor Selection
+
+Penalised logistic regression using the LASSO (Least Absolute Shrinkage and Selection Operator) was applied to perform variable selection and reduce the risk of overfitting. This approach is preferred over stepwise selection methods, which can lead to unstable and biased estimates.
+
+```{r preparing data}
+# creating model matrix 
+x <- model.matrix(Dengue_binary ~ Age + Gender + Temperature..C. + Humidity + 
+                    Wind.Speed..km.h. + nausea + high_fever + fatigue + headache + cough,
+                  data = weather_data)[, -1]
+
+y <- as.numeric(as.character(weather_data$Dengue_binary))
+```
+
+```{r fitting lasso}
+
+set.seed(123)
+
+cv.lasso <- cv.glmnet(x, y, alpha = 1, family = "binomial")
+
+plot(cv.lasso)
+
+
+best_lambda <- cv.lasso$lambda.min
+best_lambda
+
+
+
+```
+
+Above, we see deviance initially decrease as lambda increases, then this stabilises. This suggests that regularisation improves model performance - reducing overfitting.
+
+The optimal penalty parameter here is very close to zero, indicating minimal shrinkage ($\lambda_{min} = 2.34 \times 10^{-5}$). This implies that most predictors were retained in the model.
+
+```{r train_test split}
+
+# train/test split
+set.seed(123)
+train <- sample(1:nrow(x), nrow(x) * 0.7)
+test <- -train
+
+lasso.pred <- predict(cv.lasso, s = best_lambda, newx = x[test, ], type = "response")
+
+# classification
+pred_class <- ifelse(lasso.pred > 0.5, 1, 0)
+
+# accuracy
+mean(pred_class == y[test])
+
+```
+
+The LASSO model achieved a test accuracy of 94.2%, which indicates good classification performance - but additional metrics should be looked at here like AUC for additional model evaluation.
+
+```{r selected predictors}
+
+lasso.coef <- coef(cv.lasso, s = best_lambda)
+lasso.coef
+
+
+```
+
+The LASSO regression results indicate that all selected predictors retained non-zero coefficients at the optimal value of the penalty parameter. This suggests that each variable contributes, to some extent, to the prediction of Dengue.
+
+Among the predictors, high fever and nausea have positive coefficients, indicating that the presence of these symptoms increases the probability of Dengue. In contrast, variables such as fatigue, headache, and cough have negative coefficients, suggesting a lower association with Dengue relative to other conditions.
+
+Weather-related variables (temperature, humidity, and wind speed) have coefficients close to zero, indicating relatively weak predictive contributions compared to clinical symptoms.
+
+Overall, these findings suggest that clinical symptoms are more important predictors of Dengue than environmental factors, supporting the hypothesis that weather variables alone are insufficient for accurate disease prediction.
+
+## Random Forest
+
+A random forest model was fitted here as a flexible machine learning approach which accounts for any potential non-linear relationships and interactions between predictors. Random forests build multiple decision trees using bootstrap samples of the data, this aspect can improve predictive accuracy and reduce overfitting compared to a single decision tree.
+
+```{r RF}
+
+set.seed(123)
+
+
+n <- nrow(weather_data)
+
+train <- runif(n) < 0.7
+
+
+train.weather_data <- weather_data[train,]
+test.weather_data <- weather_data[!train, ]
+
+
+str(test.weather_data$Dengue_binary)
+
+test.weather_data <- test.weather_data %>%
+  mutate(Dengue_binary = as.numeric(as.character(Dengue_binary)))
+
+train.weather_data <- train.weather_data %>%
+  mutate(Dengue_binary = as.numeric(as.character(Dengue_binary)))
+
+
+rf.model <- randomForest(
+  as.factor(Dengue_binary) ~ Age + Gender + Temperature..C. + Humidity +
+    Wind.Speed..km.h. + nausea + high_fever + fatigue + headache + cough, subset = train,
+  data = weather_data,
+  ntree = 100
+)
+
+pred_rf <- predict(rf.model,
+                   newdata = test.weather_data,
+                   type = "prob")[,2]
+
+
+## plotting AUC curve
+
+
+roc_rf <- roc(test.weather_data$Dengue_binary, pred_rf)
+auc_rf <- auc(roc_rf)
+
+auc_rf
+
+
+plot(roc_rf, col = "blue", main = "ROC Curve - Random Forest")
+```
+
+The performance of the random forest model was evaluated using the area under the curve (AUC), which assesses the model's ability to discriminate between individuals with and without Dengue in the dataset.
+
+Here, $AUC = 0.86$ on the test set. This indicates good predictive ability but there still remains room for improvement - ideally we want an AUC close to $1$.
+
+## Logistic Regression Model
+
+Here, a logistic regression model was fitted to predict the probability of dengue infection using the selected predictor variables. Logistic regression is quite a commonly used statistical method for binary outcomes, which models the relationship between predictors and the log-odds of the outcome. This approach provides estimates of the association between each predictor and the likelihood of dengue.
+
+```{r logmodel}
+
+
+# model (exclude prognosis only here)
+
+glm.fit <- glm(Dengue_binary ~ . - prognosis,
+               data = train.weather_data,
+               family = binomial)
+
+summary(glm.fit)
+
+```
+
+The above model identified several predictors that were associated with dengue infection, in particular temperature, nausea nd high fever as statistically significant. Age appears here as borderline associated - overall, the model showed a substantial reduction in deviance compared to the null model which suggests it is useful to include predictors.
+
+```{r predicting log}
+
+pred_log <- predict(glm.fit, newdata = test.weather_data, type = "response")
+
+## converting probabilities to 0 / 1 class
+
+pred_class_log <- ifelse(pred_log > 0.5, 1, 0)
+
+pred_log <- as.numeric(pred_log)
+
+
+# confusion matrix
+table(pred_class_log)
+table(test.weather_data$Dengue_binary)
+
+# accuracy
+mean(pred_class_log == test.weather_data$Dengue_binary)
+
+
+sensitivity <- sum(pred_class_log == 1 & test.weather_data$Dengue_binary == 1) /
+               sum(test.weather_data$Dengue_binary == 1)
+
+sensitivity
+
+```
+
+From the confusion matrix, we see that the logistic model predicts mostly non-dengue (0), with accuracy $=0.937$ on the test set. This result indicates good overall classification performance, but despite high accuracy, the model may have limited sensitivity for detecting the Dengue cases. Sensitivity here \$ \approx 0.242\$.
+
+```{r ROC}
+
+roc_obj <- roc(test.weather_data$Dengue_binary, pred_log)
+
+plot(roc_obj, type = "s", print.auc = TRUE)
+
+auc(roc_obj)
+
+
+```
+
+The model achieved an AUC $= 0.912$ which indicates great discrimination power. This suggests that the model is highly effective in discriminating between Dengue and Non-Dengue cases, across a range of classification thresholds.
+
+# Evaluation
+
+When evaluating the different model performances, AUC was calculated for each model using the test dataset. The values range from 0.5 (no discrimination) to 1 (perfect discrimination), with higher values indicating better model performance.
+
+This allows for direct comparison below of logistic regression, LASSO, and random forest models.
+
+## AUC for all models
+
+```{r AUC}
+set.seed(123)
+
+auc_log <- auc(weather_data[!train, ]$Dengue_binary, pred_log)
+auc_lasso <- auc(y[test], lasso.pred)
+auc_rf <- auc(weather_data[!train, ]$Dengue_binary, pred_rf)
+
+auc_log
+auc_lasso
+auc_rf
+
+```
+
+The logistic regression model achieved the highest AUC $(0.912)$, indicating the best discriminatory performance among the models.
+
+## Calibration
+
+Following assessment of discrimination, calibration of the logistic regression model was evaluated below to further assess model performance. Calibration is necessary to examine how closely the predicted probabilities agree with the observed outcomes - additional insight into the reliability of the model's predicted risks.
+
+```{r calibration}
+
+valProbggplot(pred_log, test.weather_data$Dengue_binary)
+
+```
+
+The model demonstrated good agreement between predicted and observed probabilities, with a calibration slope of 1.04 - this indicates minimal overfitting.
+
+Together with the high AUC, it suggests that the model has both strong discrimination and good calibration.
+
+## Decision Curve Analysis
+
+Decision Curve Analysis (DCA) evaluates the clinical usefulness of a chosen model, so we know that logistic regression has good prediction performance but we now examine whether the model provides value in decision-making compared to treating all or no individuals.
+
+So, together with discrimination and calibration, DCA provides a comprehensive evaluation of model performance.
+
+```{r DCA}
+
+dca_data <- data.frame(
+  Dengue_binary = test.weather_data$Dengue_binary, pred_log = pred_log
+)
+
+str(test.weather_data$Dengue_binary)
+
+dca_model <- decision_curve(
+  Dengue_binary ~ pred_log, data = dca_data,
+  family = binomial, thresholds = seq(0, 0.5, by = 0.01)
+)
+
+plot_decision_curve(dca_model,
+                    curve.names = "Logistic Model",
+                    xlab = "Threshold Probability",
+                    ylab = "Net Benefit",
+                     legend.position = "none")
+```
+
+The decision curve demonstrates that the logistic regression model yields a higher net benefit than both "treat all" and "treat none" strategies, particularly at lower thresholds. This suggests that the model has clinical usefulness in identifying individuals at risk of Dengue, particularly when early detection is prioritised.
+
+# Discussion
+
+## Interpretation of Findings
+
+The logistic regression model demonstrated strong predictive performance, with an AUC of 0.91, indicating excellent discrimination between Dengue and non-Dengue cases. Calibration assessment showed good agreement between predicted and observed probabilities, suggesting reliable risk estimation.
+
+Clinical symptoms, particularly high fever and nausea, were identified as the most important predictors, while environmental variables such as temperature and humidity showed weaker associations.
+
+## Comparison of Models
+
+Although LASSO regression and random forest models were also evaluated, logistic regression achieved the highest AUC and provided the most interpretable model. This suggests that the relationship between predictors and outcome is adequately captured using a simple linear model.
+
+## Clinical Usefulness
+
+Decision curve analysis indicated that the model provides a positive net benefit across a range of threshold probabilities, particularly at lower thresholds. This suggests that the model may have practical utility in supporting early identification of Dengue cases.
+
+## Limitations / Future Work
+
+Due to the nature of the dataset, where symptom variables are included in prediction, the model may be overfitting due to strong associations between variables.
+
+Future research here could focus on involving additional predictors to improve the model robustness.
